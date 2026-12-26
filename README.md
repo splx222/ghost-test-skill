@@ -24,7 +24,7 @@ From this directory:
 ```powershell
 npm link
 ```
-Then `ghost-test` works from any folder on your machine. (Without `npm link`, run `node "C:\Coding\skill to view and test\bin\ghost-test.mjs" ...`.)
+Then `ghost-test` works from any folder on your machine. (Without `npm link`, run `node "<path-to-ghost-test>\bin\ghost-test.mjs" ...`.)
 
 ---
 
