@@ -1,0 +1,17 @@
+{
+  "name": "ghost-test",
+  "version": "1.0.0",
+  "description": "Silent, non-disruptive testing skill and zero-dependency runner for AI coding agents (Claude Code, Codex, Freecode, Cursor, etc.).",
+  "type": "module",
+  "bin": {
+    "ghost-test": "./bin/ghost-test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/run-tests.mjs",
+    "status": "node bin/ghost-test.mjs status"
+  },
+  "license": "MIT"
+}

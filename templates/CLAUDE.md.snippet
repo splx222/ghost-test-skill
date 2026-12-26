@@ -1,0 +1,9 @@
+## Silent Testing (`ghost-test`)
+
+When testing HTML pages, web apps, games, or scripts in this repo:
+- Use `ghost-test` so tests run with **zero audio** and **zero screen disruption**.
+- Check active state with `ghost-test status`.
+- For web/HTML: `ghost-test test <path-or-url> --json` (saves `screenshot.png` and `report.json` under `.ghost-test/runs/`).
+- For any other command (Godot/Unity/Unreal/Python/Node/etc.): `ghost-test exec -- <command>`.
+- Do not open visible browser windows or play unmuted audio while verifying changes.
+- Always report honestly if an engine/tool is unavailable and cannot be executed on this machine.

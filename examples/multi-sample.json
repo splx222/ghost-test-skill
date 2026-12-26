@@ -1,0 +1,27 @@
+{
+  "timeoutMs": 60000,
+  "gpuMode": "auto",
+  "viewport": "1280x720",
+  "measureFpsMs": 1000,
+  "clients": [
+    {
+      "name": "player1",
+      "url": "http://localhost:5173/?player=1",
+      "actions": [
+        { "type": "waitForFunction", "expression": "document.readyState === 'complete'" },
+        { "type": "keySequence", "steps": [{ "down": "w", "ms": 400 }, { "tap": "d", "tapMs": 150, "ms": 200 }, { "up": "w" }] },
+        { "type": "screenshot", "name": "player1.png" }
+      ]
+    },
+    {
+      "name": "player2",
+      "url": "http://localhost:5173/?player=2",
+      "startDelayMs": 600,
+      "actions": [
+        { "type": "waitForFunction", "expression": "document.readyState === 'complete'" },
+        { "type": "holdKey", "key": "w", "durationMs": 500 },
+        { "type": "screenshot", "name": "player2.png" }
+      ]
+    }
+  ]
+}

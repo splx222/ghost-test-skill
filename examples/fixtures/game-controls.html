@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Game Controls Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    #garage-panel { display: none; margin-top: 12px; padding: 12px; background: #1e293b; border-radius: 8px; }
+    #garage-panel.open { display: block; }
+  </style>
+</head>
+<body>
+  <h1>3D Controls Test Bench</h1>
+  <button id="open-garage" type="button">Open Garage</button>
+  <button id="locked-btn" type="button" disabled>Locked</button>
+  <div id="garage-panel">
+    <label for="car">Car:</label>
+    <select id="car">
+      <option value="civic">Honda Civic</option>
+      <option value="mclaren">McLaren 720S</option>
+      <option value="porsche">Porsche 911</option>
+    </select>
+    <div id="car-readout">civic</div>
+  </div>
+  <div id="key-log">idle</div>
+  <canvas id="gl" width="64" height="64"></canvas>
+  <script>
+    // Simulate delayed initialization (like Three.js shader warmup)
+    document.body.dataset.ready = "no";
+    setTimeout(() => {
+      document.body.dataset.ready = "yes";
+    }, 350);
+
+    // Delayed panel open on click (like async UI transition)
+    document.getElementById("open-garage").addEventListener("click", () => {
+      setTimeout(() => {
+        document.getElementById("garage-panel").classList.add("open");
+      }, 200);
+    });
+
+    // Select change updates readout
+    const car = document.getElementById("car");
+    car.addEventListener("change", () => {
+      document.getElementById("car-readout").textContent = car.value;
+    });
+
+    // Continuous keyboard hold tracker
+    window.__keyEvents = [];
+    window.__activeKeys = new Set();
+    window.__holdAccum = { KeyW: 0, KeyD: 0 };
+    let lastTick = performance.now();
+
+    setInterval(() => {
+      const now = performance.now();
+      const dt = now - lastTick;
+      lastTick = now;
+      if (window.__activeKeys.has("KeyW")) window.__holdAccum.KeyW += dt;
+      if (window.__activeKeys.has("KeyD")) window.__holdAccum.KeyD += dt;
+    }, 20);
+
+    window.addEventListener("keydown", (e) => {
+      window.__activeKeys.add(e.code);
+      window.__keyEvents.push({ type: "down", code: e.code, key: e.key, repeat: e.repeat });
+      document.getElementById("key-log").textContent = [...window.__activeKeys].join("+") || "idle";
+    });
+    window.addEventListener("keyup", (e) => {
+      window.__activeKeys.delete(e.code);
+      window.__keyEvents.push({ type: "up", code: e.code, key: e.key });
+      document.getElementById("key-log").textContent = [...window.__activeKeys].join("+") || "idle";
+    });
+  </script>
+</body>
+</html>

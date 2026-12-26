@@ -1,0 +1,6 @@
+[
+  { "type": "fill", "selector": "#name-input", "value": "Freecode" },
+  { "type": "click", "selector": "#greet-btn", "waitAfterMs": 150 },
+  { "type": "eval", "expression": "document.getElementById('status').textContent" },
+  { "type": "screenshot", "name": "after-click.png", "fullPage": false }
+]

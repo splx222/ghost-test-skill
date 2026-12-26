@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Noisy Buggy Fixture</title>
+</head>
+<body>
+  <h1>Noisy Page Fixture</h1>
+  <p id="state">Attempting audio and triggering intentional test errors...</p>
+  <script>
+    // 1. Attempt Web Audio beep (MUST be silenced by ghost-test)
+    try {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      osc.frequency.value = 440;
+      osc.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.1);
+    } catch (err) {
+      console.log("AudioContext attempt blocked:", err.message);
+    }
+
+    // 2. Attempt speechSynthesis (MUST be silenced)
+    try {
+      if (window.speechSynthesis) {
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance("This must never be heard"));
+      }
+    } catch {}
+
+    // 3. Intentional console error
+    console.error("Intentional console error for testing");
+
+    // 4. Intentional 404 network request
+    fetch("/does-not-exist-404.json").catch(() => {});
+
+    // 5. Intentional uncaught exception
+    setTimeout(() => {
+      throw new Error("Intentional uncaught exception for testing");
+    }, 50);
+  </script>
+</body>
+</html>
