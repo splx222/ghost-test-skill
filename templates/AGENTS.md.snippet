@@ -1,8 +1,8 @@
-## Verification Rules (Silent & Non-Disruptive)
+## Silent testing (`ghost-test`)
 
-Use `ghost-test` to verify work without playing sounds or stealing screen focus:
-1. Run `ghost-test status` to check if a test pass is currently `ACTIVE` or `IDLE`.
-2. Run `ghost-test detect .` to confirm the project type and silent flags.
-3. Run `ghost-test test <target> --json` for HTML files, static web folders, live URLs, Godot, Unity, Unreal, Python, or Node projects.
-4. Run `ghost-test exec -- <command>` for any arbitrary CLI/build/test command.
-5. Inspect `.ghost-test/runs/<run>/report.json` (and `screenshot.png` for web targets). Never claim a skipped test passed.
+The user may be using this computer. Test everything you build through `ghost-test`, so nothing appears on the screen and nothing is heard:
+- Web pages, apps (.exe), games, engine projects, mods, extensions, skills: `ghost-test test <path-or-url> --summary`
+- Commands that open a window: `ghost-test app -- <command>`. Everything else: `ghost-test exec -- <command>`
+- Pass steps with `--actions steps.json` to click, type and check results. Starting without an error is not enough.
+- Exit code 0 = passed, 1 = problems found, 2 = **not tested**. Never report 2 as a pass.
+- Look at the screenshots in the run folder before saying that something looks right.

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { detectProject } from "../src/detect.mjs";
 import { StatusManager, readStatus, formatStatusBanner } from "../src/status.mjs";
 import { buildEnginePlan, buildGodotScreenshotScript, buildUnityScreenshotScript, runSilentCommand } from "../src/engines.mjs";
+import { appFeatureTests } from "./app-features.mjs";
+import { browserFeatureTests } from "./browser-features.mjs";
 import { scrubSensitiveText, startStaticServer } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -233,7 +235,8 @@ try {
     assert.equal(report.ok, true);
     assert.match(report.stdout, /GHOST_TEST_ACTIVE=1/);
     assert.match(report.stdout, /SDL_AUDIODRIVER=dummy/);
-    assert.match(report.stdout, /QT_QPA_PLATFORM=offscreen/);
+    // On a private desktop Qt can open real windows out of sight; only the fallback needs its windowless mode.
+    if (report.isolation?.method === "hidden-process") assert.match(report.stdout, /QT_QPA_PLATFORM=offscreen/);
     assert.ok(fs.existsSync(path.join(outDir, "output.log")));
   });
 
@@ -914,7 +917,7 @@ try {
     const report = JSON.parse(res.stdout);
     assert.equal(report.ok, true);
     if (process.platform === "win32") {
-      assert.equal(report.audioMuteMode, "windows-wasapi-per-pid-mute");
+      assert.equal(report.audioMuteMode, "windows-session-mute-from-launch");
       assert.equal(report.audioMuterActive, true);
     } else if (process.platform === "linux") {
       assert.equal(report.audioMuteMode, "linux-pactl-per-pid-mute");
@@ -1266,6 +1269,21 @@ try {
     assert.equal(report.ok, true, JSON.stringify(report.actions, null, 2));
     assert.equal(report.actions.length, 2);
   });
+
+  await browserFeatureTests(test, TMP_STATE);
+
+  await test("multi: exclusive FPS measuring pauses the other clients instead of competing with them", () => {
+    const page = path.join(TMP_STATE, "spin.html");
+    fs.writeFileSync(page, "<!doctype html><link rel=icon href='data:,'><p>x</p><script>window.k=0;(function f(){k++;requestAnimationFrame(f)})()</script>");
+    const cfg = path.join(TMP_STATE, "exclusive.json");
+    const actions = [{ type: "barrier", name: "go" }, { type: "measureFps", durationMs: 600, exclusive: true }, { type: "eval", expression: "window.k0=k;1" }, { type: "wait", ms: 300 }, { type: "waitForFunction", expression: "k>k0+5", timeoutMs: 3000 }];
+    fs.writeFileSync(cfg, JSON.stringify({ target: page, clients: [{ name: "a", actions }, { name: "b", actions }] }));
+    const r = JSON.parse(runCli(["multi", cfg, "--out", path.join(TMP_STATE, "exclusive"), "--no-indicator", "--json"]).stdout);
+    const fps = r.clients.map((c) => c.actions.find((x) => x.action === "measureFps"));
+    assert.ok(r.ok && fps.every((f) => f.gpuContention.exclusive && !f.gpuContention.contended && f.avgFps > 20), JSON.stringify(fps));
+  });
+
+  if (process.platform === "win32") await appFeatureTests(test, fs.mkdtempSync(path.join(TMP_STATE, "apps-")));
 
   // 10. Windows corner indicator smoke test (brief 500ms non-focus-stealing badge)
   if (process.platform === "win32") {

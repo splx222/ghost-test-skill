@@ -1,35 +1,179 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { ensureDir, killProcessTree, scrubSensitiveText, findExecutableOnPath } from "./utils.mjs";
+import { fileURLToPath } from "node:url";
+import { ensureDir, killProcessTree, scrubSensitiveText, findExecutableOnPath, createTempDir, removeDirSafe, sleep } from "./utils.mjs";
 import { startProcessAudioMuter } from "./audio-mute.mjs";
+import { hostSupport, startHost } from "./native/index.mjs";
+import { buildWindowsCommandLine } from "./native/windows.mjs";
+
+const ALSA_NULL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "native", "linux", "alsa-null.conf");
 
 /**
  * Silent environment variables applied to any child process so engines/frameworks
  * (SDL, Pygame, Qt, Electron, PulseAudio, ALSA) stay quiet and offscreen where supported.
  */
-export function buildSilentEnv(baseEnv = process.env) {
-  return {
+export function buildSilentEnv(baseEnv = process.env, { isolated = false } = {}) {
+  const env = {
     ...baseEnv,
     GHOST_TEST_ACTIVE: "1",
     // Audio suppression for common cross-platform frameworks
-    SDL_AUDIODRIVER: baseEnv.SDL_AUDIODRIVER || "dummy",
+    SDL_AUDIODRIVER: baseEnv.SDL_AUDIODRIVER || "dummy", // SDL2, pygame
+    SDL_AUDIO_DRIVER: baseEnv.SDL_AUDIO_DRIVER || "dummy", // SDL3
+    ALSOFT_DRIVERS: baseEnv.ALSOFT_DRIVERS || "null", // OpenAL Soft
     PYGAME_HIDE_SUPPORT_PROMPT: "1",
-    ALSA_CONFIG_PATH: baseEnv.ALSA_CONFIG_PATH || "",
-    PULSE_SINK: baseEnv.PULSE_SINK || "null",
-    // Headless / offscreen GUI hints
-    QT_QPA_PLATFORM: baseEnv.QT_QPA_PLATFORM || "offscreen",
     MPLBACKEND: baseEnv.MPLBACKEND || "Agg",
     ELECTRON_DISABLE_SECURITY_WARNINGS: "1",
     CI: baseEnv.CI || "1",
     NO_COLOR: "1",
+  };
+  if (process.platform === "linux") env.ALSA_CONFIG_PATH = baseEnv.ALSA_CONFIG_PATH || ALSA_NULL;
+  // With a private desktop, Qt can use its real renderer because its windows are already out of sight.
+  if (!isolated && !baseEnv.QT_QPA_PLATFORM) env.QT_QPA_PLATFORM = "offscreen";
+  return env;
+}
+
+const MAX_LOG_BYTES = 2_000_000;
+
+/**
+ * Runs a command on the private desktop, so even a program that opens windows, dialogs or sound stays
+ * out of the user's way. Also records any dialog and, on failure, a picture of what was on that desktop.
+ */
+async function runIsolated({ command, args, cwd, timeoutMs, idleTimeoutMs, artifactsDir, shell, env, input, stopOnWindow }) {
+  const work = createTempDir("ghost-test-exec-");
+  const files = [path.join(work, "out"), path.join(work, "err")];
+  const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+  const tail = (f) => {
+    const n = size(f);
+    if (!n) return { text: "", cut: false };
+    const len = Math.min(n, MAX_LOG_BYTES);
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(f, "r");
+    try { fs.readSync(fd, buf, 0, len, n - len); } finally { fs.closeSync(fd); }
+    return { text: buf.toString("utf8"), cut: n > len };
+  };
+  let host = null;
+  let launchedOk = false;
+  try {
+    const stdin = input == null ? undefined : path.join(work, "in");
+    if (stdin) fs.writeFileSync(stdin, input);
+    host = await startHost({ clipboard: "protect" });
+    const start = Date.now();
+    const launched = await host.send("launch", {
+      command, args, commandLine: process.platform === "win32" ? buildWindowsCommandLine(command, args, { shell }) : undefined,
+      cwd, env, stdin, stdout: files[0], stderr: files[1], mute: true, blockBrowsers: true, uiLimits: 0,
+    });
+    if (launched.ok === false) return { startError: launched.error };
+    launchedOk = true;
+    let timedOut = false;
+    let idleTimedOut = false;
+    let seen = 0;
+    let quietSince = Date.now();
+    let st;
+    for (;;) {
+      st = await host.send("poll");
+      if (st.exited) break;
+      const now = Date.now();
+      // Dialogs are small and belong to a command's result; a real window means this is an app.
+      if (stopOnWindow && (await host.send("windows")).windows?.some((w) => w.visible && !w.minimized && w.class !== "#32770" && w.rect[2] >= 200 && w.rect[3] >= 120)) { await host.quit(); return { openedWindow: true }; }
+      const bytes = size(files[0]) + size(files[1]);
+      if (bytes !== seen) { seen = bytes; quietSince = now; }
+      if (idleTimeoutMs > 0 && now - quietSince >= idleTimeoutMs) { timedOut = true; idleTimedOut = true; break; }
+      if (timeoutMs > 0 && now - start >= timeoutMs) { timedOut = true; break; }
+      await sleep(now - start < 2000 ? 30 : 100);
+    }
+    const durationMs = Date.now() - start;
+    const full = await host.send("state").catch(() => ({}));
+    const artifacts = [];
+    if (artifactsDir && (timedOut || st.exitCode !== 0) && (full.windows || []).some((w) => w.visible && w.rect[2] > 40)) {
+      ensureDir(artifactsDir);
+      const shot = path.join(artifactsDir, "windows-at-failure.png");
+      if ((await host.send("screenshot", { all: true, path: shot }).catch(() => ({ ok: false }))).ok !== false) artifacts.push(shot);
+    }
+    const end = await host.quit();
+    const [out, err] = files.map(tail);
+    return {
+      code: st.exited ? st.exitCode : null, timedOut, idleTimedOut, durationMs, artifacts,
+      stdout: out.text, stderr: err.text, stdoutTruncated: out.cut, stderrTruncated: err.cut,
+      dialogs: full.dialogs || [], audio: full.audio || null, linksIntercepted: full.blockedLaunches || [],
+      isolation: { method: "private-desktop", ...(end.isolation || {}), leakedWindows: end.leakedWindows || [], clipboard: end.clipboard || null, systemSoundsSilenced: end.systemSoundsSilenced ?? null, pointerLocksUndone: end.pointerLocksUndone ?? 0, remainingProcesses: end.remainingProcesses ?? 0 },
+    };
+  } catch (err) {
+    err.beforeLaunch = !launchedOk;
+    throw err;
+  } finally {
+    host?.kill();
+    removeDirSafe(work);
+  }
+}
+
+/** Finds "GHOST_EVENT: {...}" milestone lines printed by custom test scripts. */
+function parseGhostEvents(text) {
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    const idx = line.indexOf("GHOST_EVENT:");
+    if (idx === -1) continue;
+    try { events.push(JSON.parse(line.slice(idx + "GHOST_EVENT:".length).trim())); } catch { /* malformed event line */ }
+  }
+  return events;
+}
+
+const REPORT_TEXT_LIMIT = 16_000;
+
+/**
+ * Runs a command silently. On Windows and Linux it runs on a private desktop; elsewhere, or if that is
+ * not possible, as a hidden process with muting. The report's `isolation` field says which one happened.
+ */
+export async function runSilentCommand(options) {
+  const { command, args = [], cwd = process.cwd(), timeoutMs = 60000, idleTimeoutMs = 0, artifactsDir, shell = false, adapter = "exec", input, stopOnWindow = false } = options;
+  const support = process.platform === "darwin" ? { available: false, reason: "commands run as hidden processes on macOS" } : hostSupport();
+  if (!support.available) return { ...(await runHiddenProcess(options)), isolation: { method: "hidden-process", reason: support.reason } };
+
+  const env = buildSilentEnv(process.env, { isolated: true });
+  if (artifactsDir) env.GHOST_TEST_ARTIFACTS_DIR = artifactsDir;
+  let r;
+  try {
+    r = await runIsolated({ command, args, cwd, timeoutMs: Number(timeoutMs) || 0, idleTimeoutMs: Number(idleTimeoutMs) || 0, artifactsDir, shell, env, input, stopOnWindow });
+  } catch (err) {
+    // Nothing ran yet, so the plain method can still do the job.
+    if (support.verified === false && err.beforeLaunch) return { ...(await runHiddenProcess(options)), isolation: { method: "hidden-process", reason: err.message } };
+    r = { startError: `Isolation engine error: ${err.message}` };
+  }
+  const base = { adapter, command, args, muted: true, hidden: true, audioMuterActive: true, audioMuteMode: process.platform === "win32" ? "windows-session-mute-from-launch" : "private-null-sink" };
+  if (r.openedWindow) return { ok: false, openedWindow: true, adapter, artifacts: [], summary: "The program opened a window" };
+  if (r.startError) {
+    return { ...base, ok: false, exitCode: null, timedOut: false, durationMs: 0, stdout: "", stderr: r.startError, artifacts: [], customEvents: [], summary: `Process error: ${r.startError}` };
+  }
+  const stdout = scrubSensitiveText(r.stdout);
+  const stderr = scrubSensitiveText(r.stderr);
+  const customEvents = parseGhostEvents(stdout);
+  const artifacts = [...r.artifacts];
+  if (artifactsDir) {
+    ensureDir(artifactsDir);
+    const logPath = path.join(artifactsDir, "output.log");
+    fs.writeFileSync(logPath, `COMMAND: ${scrubSensitiveText(`${command} ${args.join(" ")}`)}\nCWD: ${cwd}\nEXIT: ${r.code}\nTIMEOUT: ${r.timedOut}\nIDLE_TIMEOUT: ${r.idleTimedOut}\nDURATION_MS: ${r.durationMs}\nTRUNCATED_LOG: ${r.stdoutTruncated || r.stderrTruncated}\n\n--- STDOUT ---\n${stdout}\n\n--- STDERR ---\n${stderr}\n`, "utf8");
+    artifacts.unshift(logPath);
+  }
+  const ok = r.code === 0;
+  const dialogNote = r.dialogs.length ? `, dialog shown: "${r.dialogs[0].title}: ${scrubSensitiveText(r.dialogs[0].text)}"` : "";
+  return {
+    ...base, ok, exitCode: r.code, timedOut: r.timedOut, timedOutGracefully: r.timedOut && ok, idleTimedOut: r.idleTimedOut, durationMs: r.durationMs,
+    // The end of a log is where failures are, so that is the part kept when it is long.
+    stdout: stdout.slice(-REPORT_TEXT_LIMIT), stderr: stderr.slice(-REPORT_TEXT_LIMIT),
+    stdoutTruncated: r.stdoutTruncated || stdout.length > REPORT_TEXT_LIMIT, stderrTruncated: r.stderrTruncated || stderr.length > REPORT_TEXT_LIMIT,
+    artifacts, customEvents, dialogs: r.dialogs, linksIntercepted: r.linksIntercepted, audioTelemetry: r.audio, isolation: r.isolation,
+    ...(r.artifacts[0] ? { screenshotPath: r.artifacts[0] } : {}),
+    summary: r.timedOut
+      ? (r.idleTimedOut ? `Idle-timed out after ${idleTimeoutMs}ms without output (process tree terminated)` : `Timed out after ${timeoutMs}ms (process tree terminated)`) + dialogNote
+      : ok ? `Exited 0 in ${r.durationMs}ms (invisible & muted)${customEvents.length ? `, ${customEvents.length} event(s)` : ""}` : `Exited with code ${r.code} in ${r.durationMs}ms${dialogNote}`,
   };
 }
 
 /**
  * Runs a command silently with windowsHide: true, captured stdout/stderr, and timeout.
  */
-export function runSilentCommand({
+function runHiddenProcess({
+  input,
   command,
   args = [],
   cwd = process.cwd(),
@@ -57,9 +201,10 @@ export function runSilentCommand({
       const spawnOpts = {
         cwd,
         env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [input == null ? "ignore" : "pipe", "pipe", "pipe"],
         windowsHide: true,
         shell,
+        detached: process.platform !== "win32", // own process group, so a timeout ends children too
       };
       if (shell && args.length > 0) {
         // Avoid Node DEP0190 warning (passing args array with shell: true)
@@ -92,6 +237,7 @@ export function runSilentCommand({
       return;
     }
 
+    if (process.platform !== "win32") child.ghostGroup = true;
     let audioMuter = { active: false, mode: "env-only", stop: () => {} };
     if (child?.pid) {
       audioMuter = startProcessAudioMuter(child.pid, { enabled: true });
@@ -128,10 +274,10 @@ export function runSilentCommand({
     resetIdleTimer();
 
     const MAX_LOG_CHARS = 2_000_000;
-    const REPORT_TEXT_LIMIT = 16_000;
     let stdoutTruncated = false;
     let stderrTruncated = false;
 
+    if (input != null) { child.stdin?.on("error", () => {}); child.stdin?.end(input); }
     child.stdout?.on("data", (chunk) => {
       resetIdleTimer();
       stdout += chunk.toString("utf8");
@@ -182,19 +328,7 @@ export function runSilentCommand({
       const safeStdout = scrubSensitiveText(stdout);
       const safeStderr = scrubSensitiveText(stderr);
 
-      // Parse structured GHOST_EVENT: {...} milestone lines emitted by custom test scripts
-      const customEvents = [];
-      for (const line of safeStdout.split(/\r?\n/)) {
-        const idx = line.indexOf("GHOST_EVENT:");
-        if (idx === -1) continue;
-        const jsonStr = line.slice(idx + "GHOST_EVENT:".length).trim();
-        if (!jsonStr) continue;
-        try {
-          customEvents.push(JSON.parse(jsonStr));
-        } catch {
-          // ignore malformed event line
-        }
-      }
+      const customEvents = parseGhostEvents(safeStdout);
 
       const artifacts = [];
       if (artifactsDir) {
@@ -425,7 +559,6 @@ export function buildEnginePlan(detection) {
 
     case "node-script":
     case "node-project":
-    case "electron-app":
       return {
         type: detection.type,
         available: true,
@@ -434,11 +567,33 @@ export function buildEnginePlan(detection) {
           detection.type === "node-script"
             ? ["node", detection.target]
             : ["npm", "test"],
-        testCommandNote:
-          detection.type === "electron-app"
-            ? "For Electron UI checks, pass --mute-audio and drive via Playwright/CDP against a hidden window."
-            : "Runs hidden with stdio captured and GHOST_TEST_ACTIVE=1.",
+        testCommandNote: "Runs hidden with stdio captured and GHOST_TEST_ACTIVE=1.",
         honestLimitation: "Console output and exit codes are captured silently with no popups.",
+      };
+
+    case "unsupported":
+    case "web-server":
+    case "agent-skill":
+    case "browser-extension":
+    case "editor-extension":
+      return { type: detection.type, available: true, binary: detection.editor || null, checkCommand: null, testCommandNote: detection.notes, honestLimitation: null };
+
+    case "game-mod":
+      return {
+        type: detection.type, available: true, binary: null, checkCommand: null,
+        testCommandNote: `ghost-test test "${detection.target}"${detection.mod?.appId || detection.mod?.run ? "" : " --game <folder or program>"} --actions steps.json`,
+        honestLimitation: detection.mod?.staticOnly || null,
+      };
+
+    case "desktop-app":
+      return {
+        type: detection.type,
+        available: Boolean(detection.app),
+        binary: detection.app?.command || null,
+        checkCommand: detection.app ? [detection.app.command, ...detection.app.args] : null,
+        buildCommand: detection.buildCommand,
+        testCommandNote: "Runs the real app out of sight. Drive it with --actions (click, fill, press, drag, screenshot, expectText, audioStats...).",
+        honestLimitation: null,
       };
 
     default:
@@ -449,7 +604,7 @@ export function buildEnginePlan(detection) {
         checkCommand: null,
         testCommandNote: "Use `ghost-test exec -- <command>` to run any build/test tool silently.",
         honestLimitation:
-          "Arbitrary GUI executables on Windows/macOS may create windows or emit audio unless launched with their own headless/mute flags.",
+          "On macOS, exec runs as a normal hidden process: a program that opens its own windows would show them. Use 'ghost-test app -- <command>' for those.",
       };
   }
 }

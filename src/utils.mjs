@@ -85,11 +85,37 @@ export function createTempDir(prefix = "ghost-test-") {
 export function removeDirSafe(dirPath) {
   try {
     if (dirPath && fs.existsSync(dirPath)) {
-      fs.rmSync(dirPath, { recursive: true, force: true });
+      fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
     }
   } catch {
     // Ignore busy files on Windows cleanup
   }
+}
+
+const OWNER_FILE = "ghost-test-owner.pid";
+
+/** A browser profile folder that says which run it belongs to, so a later run can clear it up if this one is killed. */
+export async function createProfileDir(prefix) {
+  let names = [];
+  try { names = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(prefix)); } catch { /* nothing to clear up */ }
+  for (const name of names) {
+    const dir = path.join(os.tmpdir(), name);
+    let pid = 0;
+    try { pid = Number(fs.readFileSync(path.join(dir, OWNER_FILE), "utf8")); } catch { continue; }
+    if (pid > 0 && !isProcessAlive(pid)) await removeDir(dir, 1);
+  }
+  const dir = createTempDir(prefix);
+  fs.writeFileSync(path.join(dir, OWNER_FILE), String(process.pid));
+  return dir;
+}
+
+/** Deletes a folder that a closing program may still be writing to. Does not block other work meanwhile. */
+export async function removeDir(dirPath, attempts = 40) {
+  for (let i = 0; i < attempts; i++) {
+    try { await fs.promises.rm(dirPath, { recursive: true, force: true }); if (!fs.existsSync(dirPath)) return true; } catch { /* still in use */ }
+    await sleep(100);
+  }
+  return false;
 }
 
 export function ensureDir(dirPath) {
@@ -142,11 +168,18 @@ export async function startStaticServer(rootDir, { spaFallback = false, coopCoep
   };
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-    let pathname = decodeURIComponent(reqUrl.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Bad Request");
+      return;
+    }
     if (pathname === "/") pathname = "/index.html";
 
     const filePath = path.normalize(path.join(resolvedRoot, pathname));
-    if (!filePath.startsWith(resolvedRoot)) {
+    if (filePath !== resolvedRoot && !filePath.startsWith(resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep)) {
       res.writeHead(403, { "Content-Type": "text/plain" });
       res.end("Forbidden");
       return;
@@ -208,22 +241,29 @@ export function scrubSensitiveText(input) {
     .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]");
 }
 
+function signalTree(proc, signal) {
+  try {
+    if (proc.ghostGroup) process.kill(-proc.pid, signal); // started detached: its own process group
+    else proc.kill(signal);
+  } catch {
+    // already gone
+  }
+}
+
 /**
  * Forcefully terminates a process (and on Windows, its entire subprocess tree).
  */
 export async function killProcessTree(proc, graceMs = 1500) {
   if (!proc || proc.exitCode !== null) return;
   const pid = proc.pid;
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    // ignore
+  // On Windows a plain kill ends only the parent and orphans its children, so take the whole tree at once.
+  if (process.platform !== "win32") {
+    signalTree(proc, "SIGTERM");
+    const deadline = Date.now() + graceMs;
+    while (proc.exitCode === null && proc.signalCode === null && Date.now() < deadline) await sleep(50);
+    signalTree(proc, "SIGKILL"); // also reaches grandchildren that outlived the parent
+    return;
   }
-  const deadline = Date.now() + graceMs;
-  while (proc.exitCode === null && Date.now() < deadline) {
-    await sleep(50);
-  }
-  if (proc.exitCode !== null) return;
 
   if (process.platform === "win32" && pid) {
     try {
@@ -256,5 +296,17 @@ export function isProcessAlive(pid) {
 export function timestampId() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  // Milliseconds and pid keep runs started in the same second from sharing a folder.
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}${String(d.getMilliseconds()).padStart(3, "0")}-${process.pid}`;
+}
+
+/** Polls an async function until it returns something truthy. Resolves to null when time runs out. */
+export async function waitUntil(fn, timeoutMs, everyMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() >= deadline) return null;
+    await sleep(everyMs);
+  }
 }

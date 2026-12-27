@@ -1,11 +1,13 @@
+import { compareWithBaseline } from "./image-compare.mjs";
+import { PRIVATE_IO_SHIM, BrowserCompanion, answerDialogs, sessionAction } from "./browser-session.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
   findBrowserExecutable,
-  createTempDir,
-  removeDirSafe,
+  createProfileDir,
+  removeDir,
   ensureDir,
   startStaticServer,
   sleep,
@@ -234,12 +236,13 @@ const AUDIO_SHIM_SCRIPT = `
   try {
     const origPlay = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function (...args) {
-      try {
-        this.muted = true;
-        this.volume = 0;
-      } catch {}
-      logAudio("media-play-muted", this.currentSrc || this.src || this.tagName);
-      return origPlay.apply(this, args).catch(() => {});
+      // The browser itself runs with --mute-audio, so the page's own muted/volume state is left alone:
+      // a mute button must show what the page really set.
+      const what = this.currentSrc || this.src || this.tagName;
+      logAudio("media-play-muted", what);
+      const p = origPlay.apply(this, args);
+      p.catch((err) => logAudio("media-play-failed", (err && err.name) + ": " + what)); // noted here, but still the page's to handle
+      return p;
     };
   } catch {}
 
@@ -360,6 +363,44 @@ const POINTER_LOCK_SHIM_SCRIPT = `
     target.dispatchEvent(me);
     return { dispatched: true, dx, dy, targetTag: target?.tagName || null, locked: Boolean(lockedEl) };
   };
+})();
+`;
+
+// Virtual gamepads (navigator.getGamepads + connect events) and a render gate for exclusive FPS runs.
+const INPUT_SHIM_SCRIPT = `
+(() => {
+  if (window.__ghostGamepad) return;
+  const pads = [null, null, null, null];
+  const NAMES = { A:0,B:1,X:2,Y:3,LB:4,RB:5,LT:6,RT:7,Back:8,Select:8,Start:9,LS:10,RS:11,Up:12,Down:13,Left:14,Right:15,Home:16 };
+  const orig = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
+  Object.defineProperty(navigator, "getGamepads", { configurable: true, value: () => pads.some(Boolean) ? pads.map((p) => p ? { ...p, buttons: p.buttons.map((b) => ({ ...b })), axes: [...p.axes] } : null) : orig() });
+  const fire = (type, pad) => { const e = new Event(type); Object.defineProperty(e, "gamepad", { value: pad }); window.dispatchEvent(e); };
+  window.__ghostGamepad = (cmd) => {
+    const i = cmd.index || 0;
+    if (i < 0 || i > 3) return { ok: false, error: "gamepad index must be 0-3" };
+    if (cmd.disconnect) { const p = pads[i]; pads[i] = null; if (p) { p.connected = false; fire("gamepaddisconnected", p); } return { ok: true, connected: false }; }
+    if (!pads[i]) {
+      pads[i] = { id: cmd.padId || "Ghost Test Pad (STANDARD GAMEPAD)", index: i, connected: true, mapping: "standard", timestamp: performance.now(), axes: [0, 0, 0, 0],
+        buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
+        vibrationActuator: { type: "dual-rumble", playEffect: async () => "complete", reset: async () => "complete" } };
+      fire("gamepadconnected", pads[i]);
+    }
+    const p = pads[i];
+    for (const [k, v] of Object.entries(cmd.buttons || {})) {
+      const n = k in NAMES ? NAMES[k] : Number(k);
+      if (!(n >= 0 && n < 17)) return { ok: false, error: "unknown gamepad button: " + k };
+      const val = Math.max(0, Math.min(1, Number(v) || 0)); p.buttons[n] = { pressed: val > 0.1, touched: val > 0, value: val };
+    }
+    if (Array.isArray(cmd.axes)) cmd.axes.forEach((v, a) => { if (v != null && a < 4) p.axes[a] = Math.max(-1, Math.min(1, Number(v) || 0)); });
+    p.timestamp = performance.now();
+    return { ok: true, connected: true, pressed: p.buttons.map((b, n) => b.pressed ? n : -1).filter((n) => n >= 0), axes: [...p.axes] };
+  };
+
+  const raf = window.requestAnimationFrame.bind(window), caf = window.cancelAnimationFrame.bind(window);
+  let paused = false, nextId = 1e9; const waiting = new Map();
+  window.requestAnimationFrame = (cb) => { if (!paused) return raf(cb); const id = nextId++; waiting.set(id, cb); return id; };
+  window.cancelAnimationFrame = (id) => { if (!waiting.delete(id)) caf(id); };
+  window.__ghostPauseRender = (on) => { paused = on; if (!on) { const run = [...waiting.values()]; waiting.clear(); run.forEach((cb) => raf(cb)); } return paused; };
 })();
 `;
 
@@ -493,7 +534,7 @@ function shouldIgnoreUrl(url, ignorePatterns = []) {
   return false;
 }
 
-class CdpClient {
+export class CdpClient {
   constructor(wsUrl, { defaultTimeoutMs = 30000 } = {}) {
     this.wsUrl = wsUrl;
     this.defaultTimeoutMs = defaultTimeoutMs;
@@ -517,6 +558,14 @@ class CdpClient {
       });
     });
 
+    // Without this, a page or app that crashes mid-run leaves every command waiting for its full timeout.
+    this.ws.addEventListener("close", () => {
+      this.disconnected = true;
+      const waiting = [...this.pending.values()];
+      this.pending.clear();
+      for (const p of waiting) p.reject(new Error("The page or app closed its debugging connection"));
+    });
+
     this.ws.addEventListener("message", (event) => {
       let msg;
       try {
@@ -535,7 +584,7 @@ class CdpClient {
       } else if (msg.method) {
         const handlers = this.listeners.get(msg.method);
         if (handlers) {
-          for (const h of handlers) h(msg.params);
+          for (const h of [...handlers]) h(msg.params, msg.sessionId || null);
         }
       }
     });
@@ -555,7 +604,8 @@ class CdpClient {
     if (idx !== -1) list.splice(idx, 1);
   }
 
-  send(method, params = {}, timeoutMs = this.defaultTimeoutMs) {
+  send(method, params = {}, timeoutMs = this.defaultTimeoutMs, sessionId = null) {
+    if (this.disconnected) return Promise.reject(new Error("The page or app closed its debugging connection"));
     const effectiveTimeout = Math.max(1000, Number(timeoutMs) || this.defaultTimeoutMs);
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
@@ -574,7 +624,7 @@ class CdpClient {
           reject(err);
         },
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
 
@@ -587,7 +637,49 @@ class CdpClient {
   }
 }
 
-async function waitForDevToolsPort(port, timeoutMs = 15000) {
+/** Loads an unpacked extension over Chrome's private pipe, the only way current versions still allow. */
+function loadExtension(proc, dir) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Chrome did not answer when asked to load the extension")), 15000);
+    let buf = "";
+    proc.stdio[4].on("data", (d) => {
+      buf += d;
+      let end;
+      while ((end = buf.indexOf("\0")) !== -1) {
+        const msg = JSON.parse(buf.slice(0, end));
+        buf = buf.slice(end + 1);
+        if (msg.id !== 1) continue;
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(`Chrome refused the extension: ${msg.error.message}`));
+        else resolve(msg.result.id);
+      }
+    });
+    proc.stdio[3].on("error", reject);
+    proc.stdio[3].write(`${JSON.stringify({ id: 1, method: "Extensions.loadUnpacked", params: { path: path.resolve(dir) } })}\0`);
+  });
+}
+
+/** Collects errors from the extension's background worker, which belongs to no page. */
+async function watchExtension(port, id, errors) {
+  const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const cdp = new CdpClient(webSocketDebuggerUrl, { defaultTimeoutMs: 10000 });
+  await cdp.connect(8000);
+  const mine = new Set();
+  const add = (sessionId, text) => { if (mine.has(sessionId)) errors.push({ text: scrubSensitiveText(text), source: "extension background worker", url: `chrome-extension://${id}/`, line: null, column: null }); };
+  cdp.on("Runtime.exceptionThrown", (p, s) => add(s, p.exceptionDetails.exception?.description || p.exceptionDetails.text));
+  cdp.on("Runtime.consoleAPICalled", (p, s) => { if (p.type === "error") add(s, (p.args || []).map(formatRemoteObject).join(" ")); });
+  cdp.on("Target.attachedToTarget", async ({ sessionId, targetInfo }) => {
+    if (targetInfo.url.startsWith(`chrome-extension://${id}/`) && targetInfo.type === "service_worker") {
+      mine.add(sessionId);
+      await cdp.send("Runtime.enable", {}, 5000, sessionId).catch(() => {}); // also replays errors that already happened
+    }
+    await cdp.send("Runtime.runIfWaitingForDebugger", {}, 5000, sessionId).catch(() => {});
+  });
+  await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "service_worker" }] });
+  return cdp;
+}
+
+export async function waitForDevToolsPort(port, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -710,7 +802,7 @@ function decodeWsPayloadMeta(opcode, payloadData, maxPreviewChars = 500) {
 function recordWsCounters(bucket, dir, meta, now, sampleLimit = 20) {
   if (dir === "sent") {
     if (bucket.lastSentAt !== null) {
-      bucket.sentGapsMs.push(now - bucket.lastSentAt);
+      bucket.sentGapsMs.push({ from: bucket.lastSentAt, to: now });
       if (bucket.sentGapsMs.length > 500) bucket.sentGapsMs.shift();
     }
     bucket.lastSentAt = now;
@@ -720,7 +812,7 @@ function recordWsCounters(bucket, dir, meta, now, sampleLimit = 20) {
     if (bucket.recentSent.length > sampleLimit) bucket.recentSent.shift();
   } else {
     if (bucket.lastReceivedAt !== null) {
-      bucket.receivedGapsMs.push(now - bucket.lastReceivedAt);
+      bucket.receivedGapsMs.push({ from: bucket.lastReceivedAt, to: now });
       if (bucket.receivedGapsMs.length > 500) bucket.receivedGapsMs.shift();
     }
     bucket.lastReceivedAt = now;
@@ -735,8 +827,15 @@ function recordWsCounters(bucket, dir, meta, now, sampleLimit = 20) {
   }
 }
 
-function calcGapStats(gaps) {
-  if (!gaps.length) return { avgGapMs: 0, p95GapMs: 0, maxGapMs: 0 };
+/** Gap lengths minus any time ghost-test itself held the client at a sync barrier. */
+function calcGapStats(spans, harnessWaits = []) {
+  if (!spans.length) return { avgGapMs: 0, p95GapMs: 0, maxGapMs: 0, rawMaxGapMs: 0 };
+  const rawMaxGapMs = Math.max(...spans.map((g) => g.to - g.from));
+  const gaps = spans.map((g) => {
+    let held = 0;
+    for (const w of harnessWaits) held += Math.max(0, Math.min(g.to, w.to ?? Date.now()) - Math.max(g.from, w.from));
+    return Math.max(0, g.to - g.from - held);
+  });
   const sorted = [...gaps].sort((a, b) => a - b);
   const sum = gaps.reduce((a, b) => a + b, 0);
   const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
@@ -745,6 +844,7 @@ function calcGapStats(gaps) {
     avgGapMs: round2(sum / gaps.length),
     p95GapMs: round2(sorted[p95Idx]),
     maxGapMs: round2(sorted[sorted.length - 1]),
+    rawMaxGapMs: round2(rawMaxGapMs),
   };
 }
 
@@ -762,8 +862,8 @@ function summarizeWebSockets(
     const endTime = s.closedAt ?? now;
     const durationMs = Math.max(1, endTime - bucket.windowStartAt);
     const activeSec = durationMs / 1000;
-    const recvGaps = calcGapStats(bucket.receivedGapsMs);
-    const sentGaps = calcGapStats(bucket.sentGapsMs);
+    const recvGaps = calcGapStats(bucket.receivedGapsMs, wsTracker.harnessWaits);
+    const sentGaps = calcGapStats(bucket.sentGapsMs, wsTracker.harnessWaits);
 
     const conn = {
       url: s.url,
@@ -781,6 +881,7 @@ function summarizeWebSockets(
       avgReceivedGapMs: recvGaps.avgGapMs,
       p95ReceivedGapMs: recvGaps.p95GapMs,
       maxReceivedGapMs: recvGaps.maxGapMs,
+      rawMaxGapMs: Math.max(recvGaps.rawMaxGapMs, sentGaps.rawMaxGapMs),
       durationMs: Math.round(durationMs),
       messageTypes: { ...bucket.messageTypes },
     };
@@ -804,6 +905,7 @@ function summarizeWebSockets(
     totalBytesSent: connections.reduce((a, c) => a + c.bytesSent, 0),
     totalBytesReceived: connections.reduce((a, c) => a + c.bytesReceived, 0),
     maxGapMs: connections.length ? Math.max(...connections.map((c) => Math.max(c.maxReceivedGapMs, c.maxSentGapMs))) : 0,
+    rawMaxGapMs: connections.length ? Math.max(...connections.map((c) => c.rawMaxGapMs)) : 0,
     connections,
   };
 }
@@ -1203,10 +1305,87 @@ async function getElementCenter(cdp, selector, timeoutMs) {
   return res.result?.value || { found: false };
 }
 
-async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) {
+/** Like getElementCenter, but never scrolls: used for a drop target while the drag source must stay put. */
+async function getElementRect(cdp, selector, timeoutMs) {
+  const res = await cdp.send("Runtime.evaluate", {
+    expression: `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return { found: false }; const r = el.getBoundingClientRect(); return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+    returnByValue: true,
+  }, timeoutMs);
+  return res.result?.value || { found: false };
+}
+
+/**
+ * Returns a client whose Runtime calls run inside the iframe whose URL or name contains `match`, and
+ * whose mouse and touch coordinates are shifted by the iframe's position. Works across origins.
+ */
+async function frameClient(cdp, match, timeoutMs) {
+  const wanted = String(match);
+  const deadline = Date.now() + Math.min(timeoutMs, 10000);
+  for (;;) {
+    let frameId = null;
+    let sessionId = null;
+    let contextId = null;
+    for (const [sid, t] of cdp.childTargets || []) {
+      if (t.type === "iframe" && t.url.includes(wanted)) { frameId = t.targetId; sessionId = sid; }
+    }
+    if (!frameId) {
+      const { frameTree } = await cdp.send("Page.getFrameTree", {}, timeoutMs);
+      const visit = (n) => {
+        for (const c of n.childFrames || []) {
+          if (c.frame.url.includes(wanted) || c.frame.name === wanted) frameId ||= c.frame.id;
+          visit(c);
+        }
+      };
+      visit(frameTree);
+      contextId = frameId ? cdp.frameContexts?.get(frameId) : null;
+    }
+    if (frameId && (sessionId || contextId)) {
+      const offset = async () => {
+        const owner = await cdp.send("DOM.getFrameOwner", { frameId }, timeoutMs);
+        const box = await cdp.send("DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, timeoutMs);
+        return { x: box.model.content[0], y: box.model.content[1] };
+      };
+      return {
+        on: cdp.on.bind(cdp),
+        off: cdp.off.bind(cdp),
+        async send(method, params = {}, t = timeoutMs) {
+          if (method.startsWith("Input.")) {
+            const p = { ...params };
+            if (p.x != null || p.touchPoints) {
+              const o = await offset();
+              if (p.x != null) { p.x += o.x; p.y += o.y; }
+              if (p.touchPoints) p.touchPoints = p.touchPoints.map((q) => ({ ...q, x: q.x + o.x, y: q.y + o.y }));
+            }
+            return cdp.send(method, p, t);
+          }
+          if (method.startsWith("Runtime.")) return cdp.send(method, contextId ? { ...params, contextId } : params, t, sessionId);
+          return cdp.send(method, params, t);
+        },
+      };
+    }
+    if (Date.now() > deadline) return null;
+    await sleep(150);
+  }
+}
+
+export async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) {
+  if (action.frame) {
+    const type = action.type || action.action;
+    const inner = await frameClient(cdp, action.frame, Number(action.timeoutMs ?? defaultTimeoutMs));
+    if (!inner) return { action: type, ok: false, frame: action.frame, error: `No iframe whose URL or name matches '${action.frame}'` };
+    const { frame, ...rest } = action;
+    return { frame, ...(await runActionIn(inner, rest, artifactsDir, defaultTimeoutMs, ctx)) };
+  }
+  return runActionIn(cdp, action, artifactsDir, defaultTimeoutMs, ctx);
+}
+
+async function runActionIn(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) {
   const { heldKeys = new Map(), fpsSamples = [], wsTracker = null, sync = null, vars = new Map() } = ctx;
   const type = action.type || action.action;
   const actionTimeout = Number(action.timeoutMs ?? defaultTimeoutMs);
+
+  const session = await sessionAction(cdp, action, actionTimeout, ctx);
+  if (session) return session;
 
   if (type === "wait") {
     const ms = Number(action.ms || 500);
@@ -1387,22 +1566,109 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
   }
 
   if (type === "drag") {
-    const from = await getElementCenter(cdp, action.fromSelector, actionTimeout);
-    const to = await getElementCenter(cdp, action.toSelector, actionTimeout);
+    const from = action.fromSelector ? await getElementCenter(cdp, action.fromSelector, actionTimeout) : { found: true, x: Number(action.fromX), y: Number(action.fromY) };
     if (!from.found) return { action: "drag", ok: false, error: `Source not found: ${action.fromSelector}` };
+    const to = action.toSelector ? await getElementRect(cdp, action.toSelector, actionTimeout) : { found: true, x: Number(action.toX), y: Number(action.toY) };
     if (!to.found) return { action: "drag", ok: false, error: `Target not found: ${action.toSelector}` };
     const steps = Math.max(2, Number(action.steps ?? 10));
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x, y: from.y }, actionTimeout);
-    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: from.x, y: from.y, button: "left", clickCount: 1 }, actionTimeout);
-    for (let i = 1; i <= steps; i++) {
-      const mx = from.x + ((to.x - from.x) * i) / steps;
-      const my = from.y + ((to.y - from.y) * i) / steps;
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: mx, y: my, buttons: 1 }, actionTimeout);
-      await sleep(16);
+    let dragData = null;
+    const onDrag = (p) => { dragData = p.data; };
+    // draggable="true" elements hand over to an operating system drag, which would hang (or use the real
+    // mouse). Intercepting it lets the page see a complete dragstart / dragover / drop / dragend sequence.
+    cdp.on("Input.dragIntercepted", onDrag);
+    await cdp.send("Input.setInterceptDrags", { enabled: true }, actionTimeout).catch(() => {});
+    try {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x, y: from.y }, actionTimeout);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: from.x, y: from.y, button: "left", clickCount: 1 }, actionTimeout);
+      let entered = false;
+      for (let i = 1; i <= steps; i++) {
+        const x = from.x + ((to.x - from.x) * i) / steps;
+        const y = from.y + ((to.y - from.y) * i) / steps;
+        if (dragData) {
+          await cdp.send("Input.dispatchDragEvent", { type: entered ? "dragOver" : "dragEnter", x, y, data: dragData }, actionTimeout);
+          entered = true;
+        } else {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 }, actionTimeout);
+        }
+        await sleep(16);
+      }
+      if (dragData) {
+        if (!entered) await cdp.send("Input.dispatchDragEvent", { type: "dragEnter", x: to.x, y: to.y, data: dragData }, actionTimeout);
+        await cdp.send("Input.dispatchDragEvent", { type: "dragOver", x: to.x, y: to.y, data: dragData }, actionTimeout);
+        await cdp.send("Input.dispatchDragEvent", { type: "drop", x: to.x, y: to.y, data: dragData }, actionTimeout);
+      }
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", clickCount: 1 }, actionTimeout);
+    } finally {
+      cdp.off("Input.dragIntercepted", onDrag);
+      await cdp.send("Input.setInterceptDrags", { enabled: false }, 3000).catch(() => {});
     }
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", clickCount: 1 }, actionTimeout);
     await sleep(Number(action.waitAfterMs ?? 100));
-    return { action: "drag", ok: true, from: action.fromSelector, to: action.toSelector };
+    const expectResult = await verifyExpectations(cdp, action, actionTimeout, vars);
+    return {
+      action: "drag",
+      ok: expectResult.ok,
+      kind: dragData ? "html5-drag-and-drop" : "pointer",
+      from: action.fromSelector ?? [from.x, from.y],
+      to: action.toSelector ?? [to.x, to.y],
+      ...(expectResult.ok ? {} : { error: `Post-drag check failed: ${expectResult.error}` }),
+    };
+  }
+
+  if (type === "navigate" || type === "goto") {
+    const to = String(action.url || "").replace(/^extension:/, `chrome-extension://${vars.get("extensionId")}/`);
+    const loaded = new Promise((r) => { const h = (_p, sid) => { if (!sid) { cdp.off("Page.loadEventFired", h); r(true); } }; cdp.on("Page.loadEventFired", h); });
+    const res = await cdp.send("Page.navigate", { url: to }, actionTimeout);
+    if (res.errorText) return { action: type, ok: false, url: to, error: res.errorText };
+    const done = await Promise.race([loaded, sleep(actionTimeout).then(() => false)]);
+    await sleep(Number(action.waitAfterMs ?? 300));
+    return { action: type, ok: done, url: scrubSensitiveText(to), ...(done ? {} : { error: `Page did not finish loading within ${actionTimeout}ms` }) };
+  }
+
+  if (type === "tap" || type === "longPress" || type === "swipe" || type === "pinch") {
+    const c = action.selector ? await getElementCenter(cdp, action.selector, actionTimeout) : { found: true, x: Number(action.x ?? action.fromX ?? 200), y: Number(action.y ?? action.fromY ?? 200) };
+    if (!c.found) return { action: type, ok: false, selector: action.selector, error: "Element not found" };
+    const touch = (kind, pts) => cdp.send("Input.dispatchTouchEvent", { type: kind, touchPoints: pts.map((p, id) => ({ x: p[0], y: p[1], id })) }, actionTimeout);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, actionTimeout);
+    const steps = Math.max(2, Number(action.steps ?? 12));
+    const duration = Math.max(0, Number(action.durationMs ?? (type === "longPress" ? 700 : type === "tap" ? 40 : 250)));
+    const spread = (i) => {
+      const r = (Number(action.fromDistance ?? 80) + ((Number(action.toDistance ?? Number(action.fromDistance ?? 80) * Number(action.scale ?? 2.5)) - Number(action.fromDistance ?? 80)) * i) / steps) / 2;
+      return [[c.x - r, c.y], [c.x + r, c.y]];
+    };
+    const end = action.toSelector ? await getElementCenter(cdp, action.toSelector, actionTimeout) : { found: true, x: Number(action.toX ?? c.x + Number(action.dx ?? 0)), y: Number(action.toY ?? c.y + Number(action.dy ?? 0)) };
+    if (!end.found) return { action: type, ok: false, selector: action.toSelector, error: "Element not found" };
+    if (type === "swipe" && Math.hypot(end.x - c.x, end.y - c.y) < 1) return { action: type, ok: false, error: "A swipe needs somewhere to go: give toX/toY, dx/dy or toSelector" };
+    const slide = (i) => [[c.x + ((end.x - c.x) * i) / steps, c.y + ((end.y - c.y) * i) / steps]];
+    if (type === "tap" || type === "longPress") {
+      await touch("touchStart", [[c.x, c.y]]);
+      await sleep(duration);
+    } else {
+      const at = type === "pinch" ? spread : slide;
+      await touch("touchStart", at(0));
+      for (let i = 1; i <= steps; i++) {
+        await touch("touchMove", at(i));
+        await sleep(duration / steps);
+      }
+    }
+    await touch("touchEnd", []);
+    await sleep(Number(action.waitAfterMs ?? 100));
+    const expectResult = await verifyExpectations(cdp, action, actionTimeout, vars);
+    return { action: type, ok: expectResult.ok, x: Math.round(c.x), y: Math.round(c.y), ...(expectResult.ok ? {} : { error: `Post-${type} check failed: ${expectResult.error}` }) };
+  }
+
+  if (type === "gamepad") {
+    const call = async (cmd) => {
+      const res = await cdp.send("Runtime.evaluate", { expression: `window.__ghostGamepad ? window.__ghostGamepad(${JSON.stringify(cmd)}) : { ok: false, error: "gamepad shim not loaded" }`, returnByValue: true }, actionTimeout);
+      return res.result?.value || { ok: false, error: "gamepad shim gave no answer" };
+    };
+    const result = await call({ index: action.index, buttons: action.buttons, axes: action.axes, disconnect: action.disconnect, padId: action.padId });
+    const hold = Number(action.durationMs ?? 0);
+    if (result.ok && hold > 0) {
+      await sleep(hold);
+      await call({ index: action.index, buttons: Object.fromEntries(Object.keys(action.buttons || {}).map((k) => [k, 0])), axes: action.axes ? action.axes.map(() => 0) : undefined });
+    }
+    const expectResult = result.ok ? await verifyExpectations(cdp, action, actionTimeout, vars) : { ok: false };
+    return { action: "gamepad", ...result, ok: result.ok && expectResult.ok, ...(result.ok && !expectResult.ok ? { error: `Post-gamepad check failed: ${expectResult.error}` } : {}) };
   }
 
   if (type === "scroll") {
@@ -1715,6 +1981,8 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
     const wantTrace = Boolean(action.trace);
     const evalTimeout = Math.max(actionTimeout, durationMs + 5000);
 
+    // exclusive: one client measures at a time while the others stop drawing (their network and timers keep running)
+    const releaseGpu = action.exclusive && sync?.acquireGpu ? await sync.acquireGpu(ctx.clientName) : null;
     const contentionTicket = sync?.beginGpuSample ? sync.beginGpuSample() : null;
     const traceEvents = [];
     let traceStarted = false;
@@ -1788,8 +2056,9 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
         sample.gpuContention = {
           concurrentGpuClients: peak,
           contended: peak > 1,
+          ...(releaseGpu ? { exclusive: true } : {}),
           ...(peak > 1
-            ? { note: "Multiple GPU clients measured FPS concurrently; use --bg-gpu-mode swiftshader or solo windows for uncontested iGPU benchmarks." }
+            ? { note: "Multiple GPU clients measured FPS concurrently; add \"exclusive\": true to measureFps for an uncontested number." }
             : {}),
         };
       }
@@ -1818,6 +2087,7 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
         cdp.off("Tracing.tracingComplete", onTraceComplete);
       }
       if (contentionTicket && !contentionTicket.ended) contentionTicket.end();
+      await releaseGpu?.();
     }
   }
 
@@ -1828,8 +2098,10 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
     const name = String(action.name || "default");
     const count = Number(action.count || sync.totalClients || 2);
     const start = Date.now();
+    const held = { from: start, to: null };
+    wsTracker?.harnessWaits?.push(held);
     try {
-      await sync.waitBarrier(name, count, actionTimeout);
+      await sync.waitBarrier(name, count, actionTimeout).finally(() => { held.to = Date.now(); });
       return { action: "sync", ok: true, name, count, waitedMs: Date.now() - start };
     } catch (err) {
       return { action: "sync", ok: false, name, count, waitedMs: Date.now() - start, error: err.message || String(err) };
@@ -1863,8 +2135,10 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
     }
     const name = String(action.name || action.signal || "default");
     const start = Date.now();
+    const held = { from: start, to: null };
+    wsTracker?.harnessWaits?.push(held);
     try {
-      const payload = await sync.waitSignal(name, actionTimeout);
+      const payload = await sync.waitSignal(name, actionTimeout).finally(() => { held.to = Date.now(); });
       if (action.saveAs && payload !== undefined) {
         vars.set(String(action.saveAs), payload);
       }
@@ -2055,6 +2329,117 @@ async function runAction(cdp, action, artifactsDir, defaultTimeoutMs, ctx = {}) 
 }
 
 /**
+ * Turns on error, network, WebSocket and audio capture for a page and for every iframe and worker it
+ * starts, on any origin. Used for headless Chrome and for Electron / WebView2 apps alike.
+ */
+export async function instrumentPage(cdp, { ignoreUrls = [], includeAborted = false } = {}) {
+  const consoleLogs = [];
+  const consoleErrors = [];
+  const exceptions = [];
+  const networkFailures = [];
+  const ignoredNetworkFailures = [];
+  const wsTracker = { sockets: new Map(), harnessWaits: [] };
+  const requestUrls = new Map();
+  cdp.childTargets = new Map();
+  cdp.frameContexts = new Map();
+
+  const sourceOf = (sessionId) => {
+    const t = sessionId && cdp.childTargets.get(sessionId);
+    return t ? { source: t.type, sourceUrl: scrubSensitiveText(t.url) } : {};
+  };
+
+  cdp.on("Runtime.executionContextCreated", ({ context }, sessionId) => {
+    if (!sessionId && context.auxData?.isDefault) cdp.frameContexts.set(context.auxData.frameId, context.id);
+  });
+  cdp.on("Runtime.consoleAPICalled", (params, sessionId) => {
+    const text = scrubSensitiveText((params.args || []).map(formatRemoteObject).join(" "));
+    const entry = { type: params.type, text, timestamp: params.timestamp, ...sourceOf(sessionId) };
+    consoleLogs.push(entry);
+    if (params.type === "error") consoleErrors.push(entry);
+  });
+  cdp.on("Runtime.exceptionThrown", (params, sessionId) => {
+    const d = params.exceptionDetails || {};
+    // Sound refused before the first click is normal browser behaviour. It is listed among the audio events instead.
+    if (/^(NotAllowedError: play\(\) failed|AbortError: The play\(\) request was interrupted)/.test(d.exception?.description || "")) return;
+    exceptions.push({
+      text: scrubSensitiveText(d.exception?.description || d.text || "Uncaught exception"),
+      url: scrubSensitiveText(d.url || ""),
+      line: d.lineNumber ?? null,
+      column: d.columnNumber ?? null,
+      ...sourceOf(sessionId),
+    });
+  });
+  cdp.on("Inspector.targetCrashed", (_p, sessionId) => {
+    exceptions.push({ text: "The page process crashed", url: "", line: null, column: null, ...sourceOf(sessionId) });
+  });
+
+  cdp.on("Network.requestWillBeSent", (params) => requestUrls.set(params.requestId, params.request?.url || ""));
+  cdp.on("Network.responseReceived", (params, sessionId) => {
+    const status = params.response?.status;
+    if (!status || status < 400) return;
+    const url = scrubSensitiveText(params.response?.url || requestUrls.get(params.requestId) || "");
+    const item = { url, status, statusText: params.response?.statusText || "", type: params.type || "", ...sourceOf(sessionId) };
+    (shouldIgnoreUrl(url, ignoreUrls) ? ignoredNetworkFailures : networkFailures).push(item);
+  });
+  cdp.on("Network.loadingFailed", (params, sessionId) => {
+    const url = scrubSensitiveText(requestUrls.get(params.requestId) || "");
+    const errorText = params.errorText || "Loading failed";
+    const item = { url, errorText, type: params.type || "", ...sourceOf(sessionId) };
+    const ignored = (!includeAborted && errorText === "net::ERR_ABORTED") || shouldIgnoreUrl(url, ignoreUrls);
+    (ignored ? ignoredNetworkFailures : networkFailures).push(item);
+  });
+
+  // Native CDP WebSocket tracking (lifetime + resettable window counters, binary bytes, gap stats)
+  cdp.on("Network.webSocketCreated", (params) => wsTracker.sockets.set(params.requestId, createWsSocketEntry(params.url)));
+  const onFrame = (dir) => (params) => {
+    const sock = wsTracker.sockets.get(params.requestId);
+    if (!sock) return;
+    const now = Date.now();
+    const meta = decodeWsPayloadMeta(params.response?.opcode, params.response?.payloadData);
+    recordWsCounters(sock.lifetime, dir, meta, now);
+    recordWsCounters(sock.window, dir, meta, now);
+  };
+  cdp.on("Network.webSocketFrameSent", onFrame("sent"));
+  cdp.on("Network.webSocketFrameReceived", onFrame("received"));
+  cdp.on("Network.webSocketClosed", (params) => {
+    const sock = wsTracker.sockets.get(params.requestId);
+    if (sock) sock.closedAt = Date.now();
+  });
+
+  // Cross-origin iframes and workers live in other processes. Each is paused at birth, instrumented, then
+  // released, so errors in its very first line are caught too.
+  const attach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  cdp.on("Target.attachedToTarget", async ({ sessionId, targetInfo, waitingForDebugger }) => {
+    cdp.childTargets.set(sessionId, { ...targetInfo });
+    const send = (m, p = {}) => cdp.send(m, p, 5000, sessionId).catch(() => {});
+    const setup = [send("Runtime.enable"), send("Network.enable"), send("Target.setAutoAttach", attach)];
+    if (targetInfo.type === "iframe") {
+      setup.push(send("Page.enable"));
+      for (const source of PAGE_SHIMS) setup.push(send("Page.addScriptToEvaluateOnNewDocument", { source }));
+    }
+    if (waitingForDebugger) setup.push(send("Runtime.runIfWaitingForDebugger"));
+    await Promise.all(setup);
+  });
+  cdp.on("Target.targetInfoChanged", ({ targetInfo }) => {
+    for (const t of cdp.childTargets.values()) if (t.targetId === targetInfo.targetId) t.url = targetInfo.url;
+  });
+  cdp.on("Page.frameNavigated", ({ frame }, sessionId) => {
+    const t = sessionId && cdp.childTargets.get(sessionId);
+    if (t && t.targetId === frame.id) t.url = frame.url;
+  });
+
+  const dialogs = answerDialogs(cdp);
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Network.enable");
+  await cdp.send("Target.setAutoAttach", attach).catch(() => {});
+  for (const source of PAGE_SHIMS) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source });
+  return { consoleLogs, consoleErrors, exceptions, networkFailures, ignoredNetworkFailures, wsTracker, dialogs };
+}
+
+const PAGE_SHIMS = [AUDIO_SHIM_SCRIPT, POINTER_LOCK_SHIM_SCRIPT, INPUT_SHIM_SCRIPT, PRIVATE_IO_SHIM];
+
+/**
  * Runs a silent, headless Chrome/Edge verification pass against a URL, HTML file,
  * or static directory. Zero audio output, zero visible windows, zero focus theft.
  */
@@ -2080,8 +2465,10 @@ export async function runBrowserTest({
   clientName = "client",
   failFast = true,
   actions = [],
+  extension = null,
   onStep = () => {},
 }) {
+  if (!(timeoutMs > 0)) timeoutMs = 2_000_000_000; // 0 means no limit
   const browserPath = findBrowserExecutable();
   if (!browserPath) {
     throw new Error(
@@ -2090,26 +2477,29 @@ export async function runBrowserTest({
   }
 
   ensureDir(artifactsDir);
-  const userDataDir = createTempDir("ghost-test-chrome-");
+  const userDataDir = await createProfileDir("ghost-test-chrome-");
   let staticServer = null;
   let chromeProc = null;
   let cdp = null;
 
-  const consoleLogs = [];
-  const consoleErrors = [];
-  const exceptions = [];
-  const networkFailures = [];
-  const ignoredNetworkFailures = [];
+  let consoleLogs = [];
+  let consoleErrors = [];
+  let exceptions = [];
+  let networkFailures = [];
+  let ignoredNetworkFailures = [];
   const actionResults = [];
   const artifacts = [];
   const heldKeys = new Map();
   const fpsSamples = [];
-  const wsTracker = { sockets: new Map() };
+  let wsTracker = { sockets: new Map(), harnessWaits: [] };
   const vars = new Map();
+  const extensionErrors = [];
+  let browserCdp = null;
+  let companion = null;
 
   try {
     let url = target;
-    if (/^https?:\/\//i.test(target) || /^file:\/\//i.test(target)) {
+    if (/^(extension:|about:blank$)/.test(target) || /^https?:\/\//i.test(target) || /^file:\/\//i.test(target)) {
       url = target;
     } else {
       const resolved = path.resolve(target);
@@ -2132,8 +2522,11 @@ export async function runBrowserTest({
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-popup-blocking",
-      "--disable-extensions",
+      ...(extension ? ["--remote-debugging-pipe", "--enable-unsafe-extension-debugging"] : ["--disable-extensions"]),
       "--disable-background-networking",
+      // A made-up camera and microphone, so a page can be tested without switching on the user's real ones.
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
       "--disable-sync",
       "--disable-dev-shm-usage",
       ...buildGpuArgs(gpuMode),
@@ -2149,124 +2542,74 @@ export async function runBrowserTest({
       chromeEnv.SHIM_MCCOMPAT = "0x800000001";
     }
     chromeProc = spawn(browserPath, args, {
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: extension ? ["ignore", "ignore", "pipe", "pipe", "pipe"] : ["ignore", "ignore", "pipe"],
       windowsHide: true,
       env: chromeEnv,
     });
 
-    const port = await waitForActivePortFile(userDataDir, chromeProc, 15000);
+    const port = await waitForActivePortFile(userDataDir, chromeProc, 30000);
     const wsUrl = await waitForDevToolsPort(port, 15000);
 
     cdp = new CdpClient(wsUrl, { defaultTimeoutMs: Math.max(timeoutMs, 15000) });
     await cdp.connect(15000);
 
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Network.enable");
+    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    const browserClient = new CdpClient(webSocketDebuggerUrl, { defaultTimeoutMs: 10000 });
+    await browserClient.connect(8000);
+    companion = new BrowserCompanion({
+      client: browserClient, port, mainTargetId: wsUrl.split("/").pop(), downloadDir: path.join(artifactsDir, "downloads"),
+      newClient: (u) => new CdpClient(u, { defaultTimeoutMs: Math.max(timeoutMs, 15000) }),
+      instrument: async (c) => {
+        const extra = await instrumentPage(c, { ignoreUrls, includeAborted });
+        for (const source of PAGE_SHIMS) await c.send("Runtime.evaluate", { expression: source }).catch(() => {});
+        await c.send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: Number(deviceScaleFactor || 1), mobile: Boolean(mobile) }).catch(() => {});
+        return extra;
+      },
+    });
+    if (extension) {
+      const id = await loadExtension(chromeProc, extension);
+      vars.set("extensionId", id);
+      onStep(`Extension loaded with id ${id}`);
+      browserCdp = await watchExtension(port, id, extensionErrors);
+      if (url.startsWith("extension:")) url = `chrome-extension://${id}/${url.slice(10)}`;
+    }
+    await companion.start();
+    const page = await instrumentPage(cdp, { ignoreUrls, includeAborted });
+    ({ consoleLogs, consoleErrors, exceptions, networkFailures, ignoredNetworkFailures, wsTracker } = page);
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: viewport.width,
       height: viewport.height,
       deviceScaleFactor: Number(deviceScaleFactor || 1),
       mobile: Boolean(mobile),
     });
+    if (mobile) await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
 
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: AUDIO_SHIM_SCRIPT,
-    });
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: POINTER_LOCK_SHIM_SCRIPT,
-    });
-
-    cdp.on("Runtime.consoleAPICalled", (params) => {
-      const text = scrubSensitiveText((params.args || []).map(formatRemoteObject).join(" "));
-      const entry = { type: params.type, text, timestamp: params.timestamp };
-      consoleLogs.push(entry);
-      if (params.type === "error") {
-        consoleErrors.push(entry);
-      }
-    });
-
-    cdp.on("Runtime.exceptionThrown", (params) => {
-      const d = params.exceptionDetails || {};
-      exceptions.push({
-        text: scrubSensitiveText(d.exception?.description || d.text || "Uncaught exception"),
-        url: scrubSensitiveText(d.url || ""),
-        line: d.lineNumber ?? null,
-        column: d.columnNumber ?? null,
-      });
-    });
-
-    const requestUrls = new Map();
-    cdp.on("Network.requestWillBeSent", (params) => {
-      requestUrls.set(params.requestId, params.request?.url || "");
-    });
-    cdp.on("Network.responseReceived", (params) => {
-      const status = params.response?.status;
-      if (status && status >= 400) {
-        const reqUrl = scrubSensitiveText(params.response?.url || requestUrls.get(params.requestId) || "");
-        const item = {
-          url: reqUrl,
-          status,
-          statusText: params.response?.statusText || "",
-          type: params.type || "",
-        };
-        if (shouldIgnoreUrl(reqUrl, ignoreUrls)) {
-          ignoredNetworkFailures.push(item);
-        } else {
-          networkFailures.push(item);
-        }
-      }
-    });
-    cdp.on("Network.loadingFailed", (params) => {
-      const reqUrl = scrubSensitiveText(requestUrls.get(params.requestId) || "");
-      const errText = params.errorText || "Loading failed";
-      const item = { url: reqUrl, errorText: errText, type: params.type || "" };
-      if ((!includeAborted && errText === "net::ERR_ABORTED") || shouldIgnoreUrl(reqUrl, ignoreUrls)) {
-        ignoredNetworkFailures.push(item);
-      } else {
-        networkFailures.push(item);
-      }
-    });
-
-    // Native CDP WebSocket tracking (lifetime + resettable window counters, binary bytes, gap stats)
-    cdp.on("Network.webSocketCreated", (params) => {
-      wsTracker.sockets.set(params.requestId, createWsSocketEntry(params.url));
-    });
-    cdp.on("Network.webSocketFrameSent", (params) => {
-      const sock = wsTracker.sockets.get(params.requestId);
-      if (!sock) return;
-      const now = Date.now();
-      const meta = decodeWsPayloadMeta(params.response?.opcode, params.response?.payloadData);
-      recordWsCounters(sock.lifetime, "sent", meta, now);
-      recordWsCounters(sock.window, "sent", meta, now);
-    });
-    cdp.on("Network.webSocketFrameReceived", (params) => {
-      const sock = wsTracker.sockets.get(params.requestId);
-      if (!sock) return;
-      const now = Date.now();
-      const meta = decodeWsPayloadMeta(params.response?.opcode, params.response?.payloadData);
-      recordWsCounters(sock.lifetime, "received", meta, now);
-      recordWsCounters(sock.window, "received", meta, now);
-    });
-    cdp.on("Network.webSocketClosed", (params) => {
-      const sock = wsTracker.sockets.get(params.requestId);
-      if (sock) sock.closedAt = Date.now();
-    });
+    sync?.registerRenderGate?.(clientName, (paused) =>
+      cdp.send("Runtime.evaluate", { expression: `window.__ghostPauseRender?.(${paused})` }, 3000).catch(() => {})
+    );
 
     onStep(`Loading ${scrubSensitiveText(url)}`);
     const loadPromise = new Promise((resolve) => {
       const timer = setTimeout(resolve, timeoutMs);
-      cdp.on("Page.loadEventFired", () => {
+      cdp.on("Page.loadEventFired", (_p, sessionId) => {
+        if (sessionId) return; // an iframe finished, not the page
         clearTimeout(timer);
         resolve();
       });
     });
 
+    // A browser that has only just started draws a few frames a second at first. Waiting that out on the blank page
+    // keeps the first second of a game or animation from looking frozen.
+    await cdp.send("Runtime.evaluate", {
+      expression: "new Promise((done) => { let good = 0, last = performance.now(); const end = last + 3000; const f = () => { const now = performance.now(); good = now - last < 40 ? good + 1 : 0; last = now; good >= 5 || now > end ? done(good) : requestAnimationFrame(f); }; requestAnimationFrame(f); setTimeout(done, 3000); })",
+      awaitPromise: true,
+    }, 5000).catch(() => {});
     await cdp.send("Page.navigate", { url }, timeoutMs);
     await loadPromise;
     await sleep(waitMs);
 
-    const actionCtx = { heldKeys, fpsSamples, wsTracker, sync, vars };
+    const actionCtx = { heldKeys, fpsSamples, wsTracker, sync, vars, clientName, companion, dialogs: page.dialogs };
+    let current = { cdp, page }; // the tab that steps act on
     let namedScreenshotsTaken = 0;
     let explicitFpsTaken = false;
     for (const action of actions) {
@@ -2275,9 +2618,22 @@ export async function runBrowserTest({
       if (aType === "measureFps" || aType === "fps") explicitFpsTaken = true;
       const label = action.selector || action.name || action.label || action.text || (Array.isArray(action.keys) ? action.keys.join("+") : action.key) || "";
       onStep(`Action: ${aType} ${label}`.trim());
-      const result = await runAction(cdp, action, artifactsDir, timeoutMs, actionCtx);
+      let result;
+      if (aType === "switchTab" || aType === "closeTab") {
+        const wait = Number(action.timeoutMs ?? Math.min(timeoutMs, 10000));
+        const back = action.to === "main" || action.main;
+        const tab = aType === "closeTab" ? companion.tabs.find((t) => t.cdp === current.cdp) || (await companion.findTab(action.url || action.title, wait)) : back ? null : await companion.findTab(action.url || action.title, wait);
+        result = tab || back ? { action: aType, ok: true, url: scrubSensitiveText(tab?.url || url) } : { action: aType, ok: false, error: `The page opened no tab or window${action.url || action.title ? ` matching '${action.url || action.title}'` : ""} within ${wait}ms` };
+        if (aType === "closeTab" && tab) await companion.client.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => {});
+        if (result.ok) current = aType === "switchTab" && tab ? tab : { cdp, page };
+        actionCtx.dialogs = current.page.dialogs;
+        actionCtx.wsTracker = current.page.wsTracker;
+        if (aType === "switchTab") await current.cdp.send("Page.bringToFront").catch(() => {});
+      } else result = await runAction(current.cdp, action, artifactsDir, timeoutMs, actionCtx);
+      if (aType === "screenshot") result = await compareWithBaseline(result, action, () => runAction(current.cdp, action, artifactsDir, timeoutMs, actionCtx));
       actionResults.push(result);
       if (result.path) artifacts.push(result.path);
+      if (result.diffPath) artifacts.push(result.diffPath);
       if (!result.ok && sync?.markFailed && failFast && action.failFast !== false) {
         sync.markFailed(clientName, new Error(`Action '${aType}' failed: ${result.error || "failed"}`));
         break;
@@ -2341,6 +2697,7 @@ export async function runBrowserTest({
           horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
           webgl,
           audioEvents: window.__ghostAudioEvents || [],
+          outside: window.__ghostClipboard ? window.__ghostClipboard.events : [],
           audioTelemetry: window.__ghostGetAudioStats ? window.__ghostGetAudioStats() : null
         };
       })()`,
@@ -2349,6 +2706,9 @@ export async function runBrowserTest({
     const dom = evalSummary.result?.value || {};
     if (dom.url) dom.url = scrubSensitiveText(dom.url);
     const audioEvents = Array.isArray(dom.audioEvents) ? dom.audioEvents : [];
+    const warnings = [];
+    const refused = audioEvents.filter((e) => /media-play-failed/.test(JSON.stringify(e)) && /NotAllowedError/.test(JSON.stringify(e))).length;
+    if (refused) warnings.push(`${refused} sound(s) were refused by the browser because the page played them before any click or key press. Real visitors will not hear them either.`);
     const audioTelemetry = dom.audioTelemetry || null;
     const webgl = dom.webgl ? { ...dom.webgl, gpuMode } : { available: false, gpuMode };
     delete dom.audioEvents;
@@ -2379,6 +2739,10 @@ export async function runBrowserTest({
     const websockets = summarizeWebSockets(wsTracker, { includeSamples: true, useWindow: false });
 
     const failedActions = actionResults.filter((r) => !r.ok);
+    exceptions.push(...companion.findings("exceptions"));
+    consoleErrors.push(...companion.findings("consoleErrors"));
+    networkFailures.push(...companion.findings("networkFailures"));
+    exceptions.push(...extensionErrors.filter((e) => !exceptions.some((x) => x.text === e.text))); // the page sees some of them too
     const ok =
       exceptions.length === 0 &&
       consoleErrors.length === 0 &&
@@ -2421,7 +2785,12 @@ export async function runBrowserTest({
       exceptions,
       networkFailures,
       ignoredNetworkFailuresCount: ignoredNetworkFailures.length,
+      dialogs: page.dialogs.seen.map(({ taken, ...d }) => d),
+      downloads: companion.downloads.map(({ guid, taken, ...d }) => d),
+      tabs: companion.tabs.map((t) => ({ url: scrubSensitiveText(t.url), title: t.title, open: t.open })),
+      heldBack: dom.outside || [],
       audioEventsSilenced: audioEvents,
+      warnings,
       audioTelemetry,
       actions: actionResults,
       artifacts,
@@ -2441,6 +2810,8 @@ export async function runBrowserTest({
       }
       heldKeys.clear();
     }
+    companion?.close();
+    browserCdp?.close();
     cdp?.close();
     if (chromeProc && chromeProc.exitCode === null) {
       await killProcessTree(chromeProc, 1000);
@@ -2448,7 +2819,7 @@ export async function runBrowserTest({
     if (staticServer) {
       await staticServer.close().catch(() => {});
     }
-    removeDirSafe(userDataDir);
+    await removeDir(userDataDir);
   }
 }
 
