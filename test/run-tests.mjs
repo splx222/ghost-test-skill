@@ -18,10 +18,16 @@ const BIN = path.join(ROOT, "bin", "ghost-test.mjs");
 const FIXTURES = path.join(ROOT, "examples", "fixtures");
 const TMP_STATE = fs.mkdtempSync(path.join(os.tmpdir(), "ghost-test-suite-"));
 
+// "npm test" runs everything. "npm test -- web" runs one group, so the groups can also run side by side.
+const only = process.argv[2];
+if (only && !["core", "web", "apps"].includes(only)) { console.error(`Unknown group "${only}". Use core, web or apps.`); process.exit(2); }
+const runs = (group) => !only || only === group;
+
 let passed = 0;
 let failed = 0;
 
-async function test(name, fn) {
+async function test(name, fn, group = "core") {
+  if (!runs(group)) return;
   try {
     await fn();
     passed++;
@@ -1270,7 +1276,7 @@ try {
     assert.equal(report.actions.length, 2);
   });
 
-  await browserFeatureTests(test, TMP_STATE);
+  await browserFeatureTests((name, fn) => test(name, fn, "web"), TMP_STATE);
 
   await test("multi: exclusive FPS measuring pauses the other clients instead of competing with them", () => {
     const page = path.join(TMP_STATE, "spin.html");
@@ -1283,7 +1289,7 @@ try {
     assert.ok(r.ok && fps.every((f) => f.gpuContention.exclusive && !f.gpuContention.contended && f.avgFps > 20), JSON.stringify(fps));
   });
 
-  if (process.platform === "win32") await appFeatureTests(test, fs.mkdtempSync(path.join(TMP_STATE, "apps-")));
+  if (process.platform === "win32" && runs("apps")) await appFeatureTests((name, fn) => test(name, fn, "apps"), fs.mkdtempSync(path.join(TMP_STATE, "apps-")));
 
   // 10. Windows corner indicator smoke test (brief 500ms non-focus-stealing badge)
   if (process.platform === "win32") {

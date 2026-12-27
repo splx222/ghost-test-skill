@@ -78,3 +78,5 @@ Tried on Windows 11: web pages, browser extensions, WinForms, WPF (.NET Framewor
 ```powershell
 npm test
 ```
+
+`npm test -- core`, `npm test -- web` and `npm test -- apps` each run one group. They can run side by side.

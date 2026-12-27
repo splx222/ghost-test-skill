@@ -180,7 +180,7 @@ export async function browserFeatureTests(test, tmp) {
         { type: "emulate", colorScheme: "dark", reducedMotion: true, timezone: "Asia/Tokyo", locale: "de-DE", geolocation: { latitude: 50.5, longitude: 14.4 } },
         { type: "waitForFunction", expression: "matchMedia('(prefers-color-scheme: dark)').matches && matchMedia('(prefers-reduced-motion: reduce)').matches && new Date(0).getHours()===9 && (1.5).toLocaleString()==='1,5'", timeoutMs: 1500 },
         { type: "eval", expression: "navigator.geolocation.getCurrentPosition(p=>g.textContent=p.coords.latitude,e=>g.textContent=e.message);1" }, { type: "waitForText", selector: "#g", text: "50.5", timeoutMs: 4000 },
-        { type: "eval", expression: "navigator.mediaDevices.getUserMedia({video:true,audio:true}).then(m=>window.cam=m.getTracks().map(t=>t.label).join());1" }, { type: "waitForFunction", expression: "/fake/i.test(window.cam)", timeoutMs: 5000 }]);
+        { type: "eval", expression: "navigator.mediaDevices.getUserMedia({video:true,audio:true}).then(m=>window.cam=m.getTracks().map(t=>t.label).join());1" }, { type: "waitForFunction", expression: "/fake/i.test(window.cam)", timeoutMs: 20000 }]);
       assert.ok(r.ok, why(r));
       const bad = await run(`http://127.0.0.1:${s.port}/`, [{ type: "upload", selector: "#f", files: ["nope.txt"] }]);
       assert.ok(!bad.ok);

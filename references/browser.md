@@ -87,6 +87,7 @@ Use built-in cross-client sync primitives inside `actions` instead of guessing `
 - Add `"exclusive": true` to `measureFps` in `multi`: the other clients stop drawing while one measures, so the number is not distorted. `--bg-gpu-mode swiftshader` is only for light 2D clients.
 
 ## Good to know
+- A page that asks for the camera gets a made-up picture. The browser can need several seconds to start it, so wait for it with `timeoutMs: 20000`.
 - Sound is measured before it is muted: `audioStats` reports loudness, clipping and direction although nothing is heard.
 - A sound started before the first click is refused by real browsers as well. The report warns about it.
 - Only Chromium-based browsers are used. Safari- or Firefox-only bugs are not found.
